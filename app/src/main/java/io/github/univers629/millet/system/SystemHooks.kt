@@ -265,6 +265,7 @@ object SystemHooks {
         SystemState.refreshPrimaryUserWhitePackageSnapshot()
         SystemState.refreshPrimaryUserForceFreezePackageSnapshot()
         ActiveImeTracker.warmUpAsync(SystemState.systemContext)
+        PushProxyNotifyStore.warmUp()
         runCatching { SystemState.syncUserWhiteListToListAppsManager(loader = classLoader) }
             .onSuccess { delta ->
                 if (delta != null && (delta.first > 0 || delta.second > 0)) {
@@ -308,6 +309,8 @@ object SystemHooks {
         try { OnDemandDownloadShield.onHotReloading() } catch (_: Throwable) {}
         try { AutofillCredentialShield.onHotReloading() } catch (_: Throwable) {}
         try { HardwareCodecGuard.onHotReloading() } catch (_: Throwable) {}
+        // 代发通知记录先同步刷盘，再回收 BackgroundMemoryExecutor 尚未执行的异步写盘任务
+        try { PushProxyNotifyStore.onHotReloading() } catch (_: Throwable) {}
         // 先停止并等待 BackgroundMemoryExecutor 退出，再由 FrozenSensorController 同步恢复已暂停传感器，
         // 避免在途工作线程在恢复后再次下发 allow=false 导致传感器跨热重载永久失活
         try { BackgroundMemoryExecutor.onHotReloading() } catch (_: Throwable) {}

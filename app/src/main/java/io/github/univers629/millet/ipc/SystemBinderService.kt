@@ -53,6 +53,13 @@ class SystemBinderService : Binder() {
         }
 
         return try {
+            // 所有业务事务统一鉴权：Binder 句柄仅应流向模块 App / PowerKeeper / system_server，
+            // 即使句柄被意外转发给第三方，也不允许其读取进程/冻结统计或改写服务端状态。
+            if (!isAuthorizedModuleCaller()) {
+                Logger.alwaysWarn("拒绝未授权进程调用 SystemBinderService: code=$code uid=${Binder.getCallingUid()}")
+                reply?.writeException(SecurityException("Unauthorized caller"))
+                return true
+            }
             when (code) {
                 MilletIpcContract.TX_REGISTER_CLIENT -> {
                     data.enforceInterface(MilletIpcContract.DESCRIPTOR_SYSTEM_SERVICE)
@@ -386,7 +393,10 @@ class SystemBinderService : Binder() {
     }
 
     /**
-     * 校验调用方是否为本模块主用户 App、system_server 或 root，防止第三方应用伪造特权 Binder 事务。
+     * 校验调用方是否为本模块主用户 App、PowerKeeper、system_server 或 root，防止第三方应用伪造特权 Binder 事务。
+     *
+     * 注意：PowerKeeper 进程也是 S1 握手的合法接收方，其 P31 补写路径会直接调用
+     * TX_APPLY_BATTERY_POLICY；若这里只放行模块包名，会把 PowerKeeper 发起的补写全部拒绝。
      */
     private fun isAuthorizedModuleCaller(): Boolean {
         val callingUid = Binder.getCallingUid()
@@ -395,7 +405,9 @@ class SystemBinderService : Binder() {
         val token = Binder.clearCallingIdentity()
         return try {
             val pm = SystemState.systemContext?.packageManager ?: return false
-            pm.getPackagesForUid(callingUid)?.contains(PrefsKeys.MODULE_PACKAGE) == true
+            val packages = pm.getPackagesForUid(callingUid) ?: return false
+            packages.contains(PrefsKeys.MODULE_PACKAGE) ||
+                packages.contains(MilletIpcContract.PACKAGE_POWER_KEEPER)
         } catch (_: Throwable) {
             false
         } finally {

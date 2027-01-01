@@ -178,11 +178,19 @@ object ModernHookInstaller {
                     }
                     val handle = builder.intercept(object : XposedInterface.Hooker {
                             override fun intercept(chain: XposedInterface.Chain): Any? {
+                                val origArgs = chain.args.toTypedArray()
+                                val paramArgs = origArgs.copyOf()
                                 val param = UnifiedHookParamImpl(
                                     thisObject = chain.thisObject,
-                                    args = chain.args.toTypedArray(),
+                                    args = paramArgs,
                                     method = chain.executable,
-                                    originalInvoker = { chain.proceed() }
+                                    originalInvoker = {
+                                        if (!paramArgs.contentEquals(origArgs)) {
+                                            chain.proceed(paramArgs)
+                                        } else {
+                                            chain.proceed()
+                                        }
+                                    }
                                 )
                                 try {
                                     beforeHandler(param)
@@ -192,7 +200,11 @@ object ModernHookInstaller {
                                 if (param.isSkipped) {
                                     return param.result
                                 }
-                                return chain.proceed()
+                                return if (!paramArgs.contentEquals(origArgs)) {
+                                    chain.proceed(paramArgs)
+                                } else {
+                                    chain.proceed()
+                                }
                             }
                         })
                     installedHandles.add(handle)
@@ -225,6 +237,7 @@ object ModernHookInstaller {
         id: String,
         name: String,
         executable: Executable,
+        onException: ((Throwable, UnifiedHookParam) -> Unit)? = null,
         beforeHandler: (UnifiedHookParam) -> Unit
     ): Boolean {
         return try {
@@ -236,11 +249,19 @@ object ModernHookInstaller {
             }
             val handle = builder.intercept(object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
+                    val origArgs = chain.args.toTypedArray()
+                    val paramArgs = origArgs.copyOf()
                     val param = UnifiedHookParamImpl(
                         thisObject = chain.thisObject,
-                        args = chain.args.toTypedArray(),
+                        args = paramArgs,
                         method = chain.executable,
-                        originalInvoker = { chain.proceed() }
+                        originalInvoker = {
+                            if (!paramArgs.contentEquals(origArgs)) {
+                                chain.proceed(paramArgs)
+                            } else {
+                                chain.proceed()
+                            }
+                        }
                     )
                     try {
                         beforeHandler(param)
@@ -250,7 +271,21 @@ object ModernHookInstaller {
                     if (param.isSkipped) {
                         return param.result
                     }
-                    return chain.proceed()
+                    return try {
+                        if (!paramArgs.contentEquals(origArgs)) {
+                            chain.proceed(paramArgs)
+                        } else {
+                            chain.proceed()
+                        }
+                    } catch (t: Throwable) {
+                        if (onException != null) {
+                            try {
+                                onException(t, param)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        throw t
+                    }
                 }
             })
             installedHandles.add(handle)
@@ -328,14 +363,22 @@ object ModernHookInstaller {
                         var proceeded = false
                         var proceedResult: Any? = null
                         var proceedThrowable: Throwable? = null
+                        val origArgs = chain.args.toTypedArray()
+                        val paramArgs = origArgs.copyOf()
                         val param = UnifiedHookParamImpl(
                             thisObject = chain.thisObject,
-                            args = chain.args.toTypedArray(),
+                            args = paramArgs,
                             method = chain.executable,
                             originalInvoker = {
                                 proceeded = true
                                 try {
-                                    chain.proceed().also { proceedResult = it }
+                                    val next = if (!paramArgs.contentEquals(origArgs)) {
+                                        chain.proceed(paramArgs)
+                                    } else {
+                                        chain.proceed()
+                                    }
+                                    proceedResult = next
+                                    next
                                 } catch (t: Throwable) {
                                     proceedThrowable = t
                                     throw t
@@ -344,7 +387,8 @@ object ModernHookInstaller {
                         )
                         val replacer = spec.replace ?: return chain.proceed()
                         return try {
-                            replacer(param)
+                            val replacement = replacer(param)
+                            if (param.isSkipped) param.result else replacement
                         } catch (t: Throwable) {
                             if (proceedThrowable != null && t === proceedThrowable) {
                                 throw t

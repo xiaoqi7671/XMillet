@@ -22,7 +22,24 @@ internal object PushProxyNotifyStore {
 
     internal const val MAX_ENTRIES = 64
 
-    private val store = PersistentStore(File(STORE_PATH), TTL_MS, MAX_ENTRIES)
+    private val persistToken = Any()
+
+    private val store = PersistentStore(
+        file = File(STORE_PATH),
+        ttlMs = TTL_MS,
+        maxEntries = MAX_ENTRIES,
+        persistDispatcher = { task -> BackgroundMemoryExecutor.post(persistToken, task) },
+    )
+
+    /** 启动期在后台预加载文件，避免第一次系统服务 Hook 热路径同步读盘。 */
+    fun warmUp() {
+        BackgroundMemoryExecutor.post(persistToken) { store.warmUp() }
+    }
+
+    /** 热重载卸载前把尚未落盘的最新快照同步刷盘，随后旧代写盘任务会被清空。 */
+    fun onHotReloading() {
+        try { store.flush() } catch (_: Throwable) {}
+    }
 
     /** 记录该 UID 的代发通知（刷新到期时间），并异步落盘。 */
     fun mark(uid: Int, action: String?) {
@@ -45,11 +62,20 @@ internal class PersistentStore(
     private val ttlMs: Long,
     private val maxEntries: Int,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    /**
+     * 异步落盘调度器：接收一个写盘任务，返回 true 表示已接管执行。
+     * 默认 null 时同步写盘（供 JVM 单测保持确定性）。
+     */
+    private val persistDispatcher: ((() -> Unit) -> Boolean)? = null,
 ) {
     private data class Entry(val expiresAt: Long, val action: String)
 
     private val entries = LinkedHashMap<Int, Entry>()
+    private val writeLock = Any()
     private var loaded = false
+
+    @Volatile
+    private var writeVersion: Long = 0L
 
     @Synchronized
     fun mark(uid: Int, action: String?) {
@@ -73,6 +99,20 @@ internal class PersistentStore(
             return false
         }
         return true
+    }
+
+    /** 预加载磁盘内容（仍同步执行，但由调用方丢到后台线程，避免 Hook 热路径首次读盘）。 */
+    @Synchronized
+    fun warmUp() {
+        ensureLoaded()
+    }
+
+    /** 同步写出当前内存快照，用于热重载等必须保证数据落盘的场景。 */
+    @Synchronized
+    fun flush() {
+        if (!loaded) return
+        val version = ++writeVersion
+        writeIfCurrent(version, serialize())
     }
 
     private fun purgeExpired(now: Long) {
@@ -101,17 +141,34 @@ internal class PersistentStore(
     }
 
     private fun persist() {
+        val version = ++writeVersion
+        val snapshot = serialize()
+        val writeTask = { writeIfCurrent(version, snapshot) }
+        val dispatcher = persistDispatcher
+        if (dispatcher?.invoke(writeTask) == true) return
+        writeTask()
+    }
+
+    private fun serialize(): String = buildString {
+        for ((uid, entry) in entries) {
+            append(uid).append('\t').append(entry.expiresAt).append('\t')
+                .append(entry.action.replace('\t', ' ')).append('\n')
+        }
+    }
+
+    private fun writeIfCurrent(version: Long, snapshot: String) {
+        synchronized(writeLock) {
+            // 若期间已有更新的快照（mark/flush）入队或写出，旧任务直接放弃，避免旧内容覆盖新内容。
+            if (version != writeVersion) return
+            writeContent(snapshot)
+        }
+    }
+
+    private fun writeContent(snapshot: String) {
         try {
             file.parentFile?.mkdirs()
             val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(
-                buildString {
-                    for ((uid, entry) in entries) {
-                        append(uid).append('\t').append(entry.expiresAt).append('\t')
-                            .append(entry.action.replace('\t', ' ')).append('\n')
-                    }
-                }
-            )
+            tmp.writeText(snapshot)
             if (!tmp.renameTo(file)) {
                 file.delete()
                 tmp.renameTo(file)

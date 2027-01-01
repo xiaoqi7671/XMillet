@@ -35,8 +35,8 @@ object MessageAppWakeWindow {
     private const val WINDOW_MS = WakeWindowPolicy.WINDOW_MS
     private const val DELIVERED_GRACE_MS = 800L
     private const val FAST_MESSAGE_REFREEZE_MS = 1_500L
-    private const val REGISTER_ECHO_SUPPRESS_MS = 2_000L
     private const val MAX_TRACKED_UIDS = 128
+    private const val NO_NETWORK_HANDLE = 0L
 
     private const val THAW_REASON = "XMillet network switch"
     private const val FREEZE_REASON = "XMillet wake window"
@@ -72,10 +72,7 @@ object MessageAppWakeWindow {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
-    private var lastDefaultNetworkHandle: Long = -1L
-
-    @Volatile
-    private var monitorRegisteredAtMs: Long = 0L
+    private var lastDefaultNetworkHandle: Long = NO_NETWORK_HANDLE
 
     @Volatile
     private var notificationHookInstalled: Boolean = false
@@ -102,21 +99,22 @@ object MessageAppWakeWindow {
                     val handle = network.networkHandle
                     val prev = lastDefaultNetworkHandle
                     lastDefaultNetworkHandle = handle
-                    // 注册瞬间系统会立即回抛当前已在线默认网络，不视为真实切网；同一句柄重复回调也不唤醒
+                    // 注册前已用 ConnectivityManager.activeNetwork 初始化当前默认网络句柄，
+                    // 框架注册瞬间回抛同一句柄时 prev == handle 直接忽略，不依赖 2 秒时间窗。
                     if (prev == handle) return
-                    val elapsedSinceRegister = SystemClock.uptimeMillis() - monitorRegisteredAtMs
-                    if (prev == -1L && elapsedSinceRegister in 0..REGISTER_ECHO_SUPPRESS_MS) return
                     BackgroundMemoryExecutor.post(TOKEN) { openOnNetworkSwitch() }
                 }
 
                 override fun onLost(network: Network) {
                     if (lastDefaultNetworkHandle == network.networkHandle) {
-                        lastDefaultNetworkHandle = -1L
+                        lastDefaultNetworkHandle = NO_NETWORK_HANDLE
                     }
                 }
             }
-            lastDefaultNetworkHandle = -1L
-            monitorRegisteredAtMs = SystemClock.uptimeMillis()
+            // 必须在注册前快照当前默认网络句柄；否则注册瞬间的回抛回调在超过 2 秒延迟时
+            // 会被误判为真实切网，把所有冻结消息应用整体唤醒一轮。
+            lastDefaultNetworkHandle = runCatching { manager.activeNetwork?.networkHandle }
+                .getOrNull() ?: NO_NETWORK_HANDLE
             manager.registerDefaultNetworkCallback(callback)
             networkCallback = callback
             monitorAttempts.set(0)
@@ -173,7 +171,12 @@ object MessageAppWakeWindow {
                 xposed,
                 ID_NOTIFICATION,
                 NAME_NOTIFICATION,
-                method
+                method,
+                onException = { t, param ->
+                    if (t is SecurityException && t.message?.contains("Invalid FGS notification") == true) {
+                        logNotificationFailure(t, param)
+                    }
+                }
             ) { param ->
                 if (hotReloading) return@installOnExecutable
                 try {
@@ -216,6 +219,40 @@ object MessageAppWakeWindow {
         } catch (t: Throwable) {
             Logger.alwaysWarn("消息应用推送到达观测安装异常:${t.javaClass.simpleName}:${t.message}")
         }
+    }
+
+    /**
+     * 临时诊断：Android 在 `fixNotification()` 的 FGS 分支只抛
+     * `SecurityException("Invalid FGS notification", cause)` 且不打印 cause，Binder 也不回传 cause。
+     * 在 system_server 侧把原始 cause 的完整堆栈落到 XMillet 日志，复现一次即可定位真正失败点。
+     */
+    private fun logNotificationFailure(t: Throwable, param: io.github.univers629.millet.core.UnifiedHookParam) {
+        val pkg = (param.args.getOrNull(0) as? String).orEmpty()
+        val uid = (param.args.getOrNull(2) as? Int) ?: -1
+        val cause = t.cause
+        val summary = buildString {
+            append("通知投递失败诊断 pkg=").append(pkg)
+            append(" uid=").append(uid)
+            append(" top=").append(t.javaClass.name).append(": ").append(t.message)
+            if (cause != null) {
+                append(" cause=").append(cause.javaClass.name).append(": ").append(cause.message)
+            }
+        }
+        Logger.alwaysWarn(summary)
+        val stack = buildString {
+            append("通知投递失败原始堆栈 pkg=").append(pkg).append(" uid=").append(uid).append('\n')
+            append(t.stackTraceToString())
+            var current = cause
+            var depth = 2
+            while (current != null && depth <= 6) {
+                append("\n-- cause ").append(depth).append(": ")
+                    .append(current.javaClass.name).append(": ").append(current.message).append(" --\n")
+                append(current.stackTraceToString())
+                current = current.cause
+                depth++
+            }
+        }
+        Logger.alwaysWarn(stack)
     }
 
     /**
@@ -277,10 +314,9 @@ object MessageAppWakeWindow {
     private fun tryBeginWindow(uid: Int, now: Long): Boolean {
         synchronized(lock) {
             if (!WakeWindowPolicy.canOpenWindow(now, lastThawAt[uid], windows.containsKey(uid))) return false
-            if (windows.size >= MAX_TRACKED_UIDS) {
-                val eldest = windows.keys.firstOrNull() ?: return false
-                windows.remove(eldest)
-            }
+            // 表满时直接拒绝新窗口，绝不静默移除仍在计时/尚未回冻的旧窗口，
+            // 否则被挤出的 UID 将失去收尾定时器并一直停在已解冻状态。
+            if (windows.size >= MAX_TRACKED_UIDS) return false
             if (!lastThawAt.containsKey(uid) && lastThawAt.size >= MAX_TRACKED_UIDS) {
                 val eldest = lastThawAt.keys.firstOrNull()
                 if (eldest != null) lastThawAt.remove(eldest)
@@ -427,8 +463,7 @@ object MessageAppWakeWindow {
             releaseWindowLockIfIdle()
             wakeLock = null
         }
-        lastDefaultNetworkHandle = -1L
-        monitorRegisteredAtMs = 0L
+        lastDefaultNetworkHandle = NO_NETWORK_HANDLE
         notificationHookInstalled = false
     }
 }
