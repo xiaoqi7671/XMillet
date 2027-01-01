@@ -253,8 +253,6 @@ internal val HOOK_ID_TARGET_HINTS: Map<String, String> = mapOf(
     "S66_LM_REPORT_NET" to "GreezeManagerService#reportNet",
     "S67_LM_EXECUTE_SERVICE" to "GreezeManagerService#notifyExcuteServices(3)",
     "S68_LM_QUIT_LIST_GUARD" to "AurogonImmobulusMode#addLaunchModeQiutList",
-    "S69_DPM_OWNER_PROBE" to "DevicePolicyManagerService#isUidDeviceOwnerLocked",
-    "S70_OWNERS_COMPONENT_GUARD" to "Owners#getDeviceOwnerComponent",
     "S34" to "DeviceIdleController#isUpcomingAlarmClock",
     "S38_DOZE_BECOME_ACTIVE" to "DeviceIdleController#becomeActiveLocked",
     "S39_DOZE_STEP_IDLE" to "DeviceIdleController#stepIdleStateLocked",

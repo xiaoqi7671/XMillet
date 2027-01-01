@@ -171,12 +171,7 @@ object MessageAppWakeWindow {
                 xposed,
                 ID_NOTIFICATION,
                 NAME_NOTIFICATION,
-                method,
-                onException = { t, param ->
-                    if (t is SecurityException && t.message?.contains("Invalid FGS notification") == true) {
-                        logNotificationFailure(t, param)
-                    }
-                }
+                method
             ) { param ->
                 if (hotReloading) return@installOnExecutable
                 try {
@@ -219,40 +214,6 @@ object MessageAppWakeWindow {
         } catch (t: Throwable) {
             Logger.alwaysWarn("消息应用推送到达观测安装异常:${t.javaClass.simpleName}:${t.message}")
         }
-    }
-
-    /**
-     * 临时诊断：Android 在 `fixNotification()` 的 FGS 分支只抛
-     * `SecurityException("Invalid FGS notification", cause)` 且不打印 cause，Binder 也不回传 cause。
-     * 在 system_server 侧把原始 cause 的完整堆栈落到 XMillet 日志，复现一次即可定位真正失败点。
-     */
-    private fun logNotificationFailure(t: Throwable, param: io.github.univers629.millet.core.UnifiedHookParam) {
-        val pkg = (param.args.getOrNull(0) as? String).orEmpty()
-        val uid = (param.args.getOrNull(2) as? Int) ?: -1
-        val cause = t.cause
-        val summary = buildString {
-            append("通知投递失败诊断 pkg=").append(pkg)
-            append(" uid=").append(uid)
-            append(" top=").append(t.javaClass.name).append(": ").append(t.message)
-            if (cause != null) {
-                append(" cause=").append(cause.javaClass.name).append(": ").append(cause.message)
-            }
-        }
-        Logger.alwaysWarn(summary)
-        val stack = buildString {
-            append("通知投递失败原始堆栈 pkg=").append(pkg).append(" uid=").append(uid).append('\n')
-            append(t.stackTraceToString())
-            var current = cause
-            var depth = 2
-            while (current != null && depth <= 6) {
-                append("\n-- cause ").append(depth).append(": ")
-                    .append(current.javaClass.name).append(": ").append(current.message).append(" --\n")
-                append(current.stackTraceToString())
-                current = current.cause
-                depth++
-            }
-        }
-        Logger.alwaysWarn(stack)
     }
 
     /**

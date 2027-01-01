@@ -246,7 +246,6 @@ object SystemHooks {
         // 2.6 唤醒窗口：切网短解冻与推送到达提前收尾
         MessageAppWakeWindow.installNetworkMonitor()
         MessageAppWakeWindow.installNotificationHook(xposed, classLoader)
-        DeviceOwnerProbe.install(xposed, classLoader)
 
         // 3. 安装 S5..S14, S20, S28..S31, 以及 S2_Gate
         ModernHookInstaller.installAll(
