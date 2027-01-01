@@ -238,11 +238,12 @@ object ModernHookInstaller {
         name: String,
         executable: Executable,
         onException: ((Throwable, UnifiedHookParam) -> Unit)? = null,
+        priority: Int = XposedInterface.PRIORITY_DEFAULT,
         beforeHandler: (UnifiedHookParam) -> Unit
     ): Boolean {
         return try {
             val builder = xposed.hook(executable)
-                .setPriority(XposedInterface.PRIORITY_DEFAULT)
+                .setPriority(priority)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
             if (xposed.apiVersion >= XposedInterface.API_102) {
                 builder.setId(id)

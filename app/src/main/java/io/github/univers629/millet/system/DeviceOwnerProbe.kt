@@ -21,6 +21,8 @@ import java.util.concurrent.atomic.AtomicLong
 object DeviceOwnerProbe {
     private const val ID = "S69_DPM_OWNER_PROBE"
     private const val NAME = "DevicePolicyManagerService#isUidDeviceOwnerLocked"
+    private const val ID_OWNERS = "S70_OWNERS_COMPONENT_GUARD"
+    private const val NAME_OWNERS = "Owners#getDeviceOwnerComponent"
     private const val NULL_LOG_INTERVAL_MS = 3_000L
 
     @Volatile private var getDeviceOwnerComponentMethod: Method? = null
@@ -32,6 +34,7 @@ object DeviceOwnerProbe {
     private val lastExceptionLogAt = AtomicLong(0)
 
     fun install(xposed: XposedInterface, classLoader: ClassLoader) {
+        installOwnersComponentGuard(xposed, classLoader)
         try {
             val dpmClass = XReflect.findClassIfExists(
                 "com.android.server.devicepolicy.DevicePolicyManagerService",
@@ -96,6 +99,63 @@ object DeviceOwnerProbe {
             }
         } catch (t: Throwable) {
             Logger.alwaysWarn("设备所有者探测挂钩安装异常: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+
+    /**
+     * `Owners#getDeviceOwnerComponent()` 在源码中只是返回 `mData.mDeviceOwner.admin`（无 owner 时返回 null），
+     * 但运行期探针已证实：`mDeviceOwner.admin` 非空时该方法实际返回了 null，导致调用方 NPE。
+     * 这里以最高优先级直接按原始语义返回 admin，绕过运行期对该方法的错误改写；
+     * 这样既修复崩溃，又保留设备所有者的正常识别。
+     */
+    private fun installOwnersComponentGuard(xposed: XposedInterface, classLoader: ClassLoader) {
+        try {
+            val ownersClass = XReflect.findClassIfExists(
+                "com.android.server.devicepolicy.Owners",
+                classLoader
+            ) ?: run {
+                Logger.alwaysWarn("Owners 组件守卫跳过: 未找到 Owners")
+                return
+            }
+            val method = ownersClass.declaredMethods.firstOrNull { candidate ->
+                candidate.name == "getDeviceOwnerComponent" && candidate.parameterCount == 0
+            } ?: run {
+                Logger.alwaysWarn("Owners 组件守卫跳过: 未找到 getDeviceOwnerComponent()")
+                return
+            }
+            val installed = ModernHookInstaller.installOnExecutable(
+                xposed,
+                ID_OWNERS,
+                NAME_OWNERS,
+                method,
+                priority = XposedInterface.PRIORITY_HIGHEST
+            ) { param ->
+                val owners = param.thisObject ?: return@installOnExecutable
+                val admin = try {
+                    val data = XReflect.getObjectField(owners, "mData") ?: return@installOnExecutable
+                    val ownerInfo = XReflect.getObjectField(data, "mDeviceOwner")
+                    if (ownerInfo == null) null else XReflect.getObjectField(ownerInfo, "admin")
+                } catch (t: Throwable) {
+                    if (!reflectionUnavailableLogged) {
+                        reflectionUnavailableLogged = true
+                        Logger.alwaysWarn(
+                            "Owners 组件守卫反射失败 ${t.javaClass.simpleName}: ${t.message}"
+                        )
+                    }
+                    return@installOnExecutable
+                }
+                // 与 Owners#getDeviceOwnerComponent() 原始字节码一致：
+                // mDeviceOwner.admin 为 null 时返回 null，否则返回 admin。
+                param.returnEarly(admin)
+            }
+            if (!installed) {
+                Logger.alwaysWarn("Owners 组件守卫安装失败: getDeviceOwnerComponent()")
+            } else {
+                Logger.alwaysWarn("Owners 组件守卫已安装: getDeviceOwnerComponent() 按 admin 字段强制返回")
+            }
+        } catch (t: Throwable) {
+            Logger.alwaysWarn("Owners 组件守卫安装异常: ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
